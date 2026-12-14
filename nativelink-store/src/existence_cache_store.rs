@@ -33,7 +33,7 @@ use nativelink_util::store_trait::{
     RemoveCallback, RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use parking_lot::Mutex;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 #[derive(Clone, Debug)]
 struct ExistenceItem(u64);
@@ -50,6 +50,19 @@ impl LenEntry for ExistenceItem {
     }
 }
 
+/// Answers `has` from an in-memory map of digests the inner store was last
+/// seen to hold, and asks the inner store only about digests the map lacks.
+///
+/// An entry leaves the map when its eviction policy expires it, when a read
+/// through this store finds no blob, when this store removes the key, or when
+/// the inner store reports through a remove callback that it dropped the key.
+/// Some inner stores cannot report removals: a `GrpcStore` refuses the
+/// callback, because the remote server deletes blobs without telling this
+/// process. Over such a store the cache logs one warning at construction and
+/// works without the callback. When the inner store deletes a blob, the
+/// cache keeps its entry until the eviction policy expires it or a read
+/// through this store finds no blob, and until then `has` reports the blob
+/// present. Set `max_seconds` to bound that window.
 #[derive(Debug, MetricsComponent)]
 pub struct ExistenceCacheStore<I: InstantWrapper> {
     #[metric(group = "inner_store")]
@@ -134,10 +147,18 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
             removal_epoch: AtomicU64::new(0),
         });
         let other_ref = Arc::downgrade(&existence_cache_store);
-        existence_cache_store
+        if let Err(err) = existence_cache_store
             .inner_store
             .register_remove_callback(Arc::new(ExistenceCacheCallback { cache: other_ref }))
-            .expect("Register remove callback should work");
+        {
+            warn!(
+                ?err,
+                max_seconds = eviction_policy.max_seconds,
+                max_count = eviction_policy.max_count,
+                max_bytes = eviction_policy.max_bytes,
+                "Inner store cannot report removals; existence cache entries stay until the eviction policy expires them"
+            );
+        }
         existence_cache_store
     }
 
