@@ -1282,7 +1282,12 @@ pub struct ExistenceCacheSpec {
 
     /// Policy used to evict items out of the store. Failure to set this
     /// value will cause items to never be removed from the store causing
-    /// infinite memory usage.
+    /// infinite memory usage. Some backends cannot report removals, such as
+    /// a `grpc` store, whose remote server deletes blobs without telling
+    /// this process. Over such a backend the store logs a warning at
+    /// startup and keeps an entry for a deleted blob until this policy
+    /// expires it or a read finds no blob; until then `has` reports the blob
+    /// present. Set `max_seconds` to bound how long that lasts.
     pub eviction_policy: Option<EvictionPolicy>,
 }
 

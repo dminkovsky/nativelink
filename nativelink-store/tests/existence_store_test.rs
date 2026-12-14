@@ -214,16 +214,25 @@ async fn copes_with_dropped_items() -> Result<(), Error> {
 /// A store that loses entries without telling anyone: Redis under
 /// allkeys-lru whose keyspace events never reach the subscriber, which is
 /// what the September 2026 capture showed. The remove callback is accepted
-/// and never called.
+/// and never called, or, as `GrpcStore` does, refused.
 #[derive(Debug, MetricsComponent)]
 struct SilentlyEvictingStore {
     inner: Arc<MemoryStore>,
+    refuses_remove_callbacks: bool,
 }
 
 impl SilentlyEvictingStore {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: MemoryStore::new(&MemorySpec::default()),
+            refuses_remove_callbacks: false,
+        })
+    }
+
+    fn refusing_remove_callbacks() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(&MemorySpec::default()),
+            refuses_remove_callbacks: true,
         })
     }
 
@@ -285,6 +294,12 @@ impl StoreDriver for SilentlyEvictingStore {
     }
 
     fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        if self.refuses_remove_callbacks {
+            return Err(make_err!(
+                Code::Internal,
+                "gRPC stores are incompatible with removal callbacks"
+            ));
+        }
         Ok(())
     }
 }
@@ -370,6 +385,52 @@ async fn an_aged_positive_asks_the_inner_store_again() -> Result<(), Error> {
         None,
         "a positive older than max_seconds must not be trusted"
     );
+    Ok(())
+}
+
+/// An existence cache over a store that refuses remove callbacks constructs
+/// instead of panicking, answers `has` from its map after a blob leaves the
+/// inner store, and drops the entry once `max_seconds` expires it.
+#[nativelink_test]
+async fn inner_store_refusing_remove_callbacks_relies_on_eviction_policy() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let inner = SilentlyEvictingStore::refusing_remove_callbacks();
+    let store = ExistenceCacheStore::new_with_time(
+        &ExistenceCacheSpec {
+            backend: StoreSpec::Noop(NoopSpec::default()),
+            eviction_policy: Some(EvictionPolicy {
+                max_seconds: 600,
+                ..Default::default()
+            }),
+        },
+        Store::new(inner.clone()),
+        MockInstantWrapped::default(),
+    );
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+    inner.inner.update_oneshot(digest, VALUE.into()).await?;
+    assert_eq!(store.has(digest).await?, Some(VALUE.len() as u64));
+    assert!(store.exists_in_cache(&digest).await);
+
+    inner.lose(digest).await;
+    assert_eq!(
+        inner.inner.has(digest).await?,
+        None,
+        "the inner store lost it"
+    );
+    MockClock::advance(Duration::from_secs(599));
+    assert_eq!(
+        store.has(digest).await?,
+        Some(VALUE.len() as u64),
+        "within max_seconds the cache answers from its map"
+    );
+
+    MockClock::advance(Duration::from_secs(2));
+    assert_eq!(
+        store.has(digest).await?,
+        None,
+        "the eviction policy expired the entry, so the cache asked the inner store"
+    );
+    assert!(!store.exists_in_cache(&digest).await);
     Ok(())
 }
 
